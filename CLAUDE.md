@@ -90,7 +90,7 @@ el Embedded Signup de la WhatsApp Business Account, el inbox unificado y los web
 firmados. No hay que crear una app de Facebook ni pasar App Review.
 
 - Documentación: https://docs.zernio.com/platforms/whatsapp
-- Base URL de la API: `https://zernio.com/api/v1`
+- Base URL de la API: `https://api.zernio.com/v2`
 - Autenticación: `Authorization: Bearer sk_<64 caracteres hex>`
 - Primeras 2 cuentas conectadas gratis, sin tarjeta
 - Tiene un **sandbox con número compartido** para probar sin tener número propio
@@ -99,28 +99,47 @@ firmados. No hay que crear una app de Facebook ni pasar App Review.
 
 | Operación | Detalle |
 |---|---|
-| Enviar | `POST /inbox/conversations/{conversationId}/messages` con `{"accountId": "...", "message": "..."}` → `200` |
-| Recibir | Webhook con el evento `message.received` |
-| Firma | Header `X-Zernio-Signature` = HMAC-SHA256 en hex minúscula del cuerpo crudo |
+| Enviar | `POST /messages` con `{"conversationId": "...", "message": "..."}` → `200` |
+| Recibir | Webhook creado con `POST /webhooks`, evento `message.received` |
+| Firma | [Standard Webhooks](https://www.standardwebhooks.com): el header `webhook-signature` trae `v1,` + el HMAC-SHA256 en base64 de `{webhook-id}.{webhook-timestamp}.{cuerpo crudo}` |
 | Deduplicación | `payload.id` — la entrega es *at-least-once* |
 | Timeout | Hay que responder `2xx` en **5 segundos** o el evento se reintenta (hasta 7 veces) |
-| Idempotencia | Header opcional `Idempotency-Key` al enviar |
+| Idempotencia | Header **obligatorio** `Idempotency-Key` al enviar y al crear el webhook |
 
 **Campos del payload `message.received` que usa el agente:**
 
 ```
-payload.id                                    id del evento (deduplicación)
-payload.message.direction                     "incoming" | "outgoing"
-payload.message.platform                      "whatsapp"
-payload.message.text                          texto del cliente
-payload.message.conversationId                necesario para responder
-payload.message.sender.phoneNumber            E.164 con "+" (puede faltar desde abril 2026)
-payload.message.sender.businessScopedUserId   identificador alternativo de Meta
-payload.account.id                            accountId, necesario para responder
+payload.id                              id del evento (deduplicación)
+payload.type                            "message.received"
+payload.data.object.direction           "incoming" | "outgoing"
+payload.data.object.platform            "whatsapp"
+payload.data.object.message             texto del cliente
+payload.data.object.conversationId      necesario para responder
+payload.data.object.senderPhoneNumber   E.164 con "+" (puede faltar desde abril 2026)
+payload.data.object.senderId            el teléfono sin "+", o el identificador de Meta si falta
+payload.dataTruncated                   true si el evento era muy grande: hay que releer el mensaje
+payload.test                            true solo en los eventos de prueba
 ```
 
-Para responder hace falta `conversationId` + `accountId`, no alcanza el teléfono. Por eso
+Para responder hace falta `conversationId`, no alcanza el teléfono. Por eso
 `MensajeEntrante` lleva un campo `contexto`.
+
+**El webhook se crea por API, no desde el dashboard.** El dashboard de Zernio todavía crea
+webhooks con el formato de la API v1 (otra firma y otro payload), y este adaptador los rechaza.
+
+**Agentes creados con la API v1.** Funcionan hasta el 7 de marzo de 2027. Si el usuario pide
+actualizar el suyo, hazlo en este orden y en un momento tranquilo: durante los segundos del
+cambio se puede perder o repetir algún mensaje.
+
+1. Regenera `agent/providers/zernio.py` y las líneas de `contexto` en `agent/providers/base.py`,
+   y agrega en `agent/main.py` el `except HTTPException` del webhook. Si `ZERNIO_BASE_URL` tiene
+   valor en el `.env` o en Railway, bórralo.
+2. Con todo listo, crea el webhook nuevo con `POST /webhooks` (Fase 5) y despliega enseguida. No
+   mandes todavía el evento de prueba: el agente viejo contesta 401 aunque el secret esté bien.
+3. Con el agente nuevo en marcha, consulta `GET /webhooks/{id}`. Si `isActive` es `false`, Zernio lo
+   apagó por los rechazos del agente viejo: reactívalo con `PATCH /webhooks/{id}` y
+   `{"isActive": true}`. Después manda el evento de prueba.
+4. Manda un WhatsApp de prueba y, cuando el agente conteste, borra el webhook viejo.
 
 ### 3.2 Meta Cloud API directo — avanzado
 
@@ -360,9 +379,9 @@ PREGUNTA 10: [Depende de la respuesta de PREGUNTA 9]
 
                 ¿Todavía no tienes número de WhatsApp Business?
                     Zernio tiene un número de pruebas compartido. Se activa así:
-                    1. GET  https://zernio.com/api/v1/whatsapp/phone-numbers
+                    1. GET  https://api.zernio.com/v2/phone-numbers
                        → en el campo "sandbox" viene el número y el accountId
-                    2. POST https://zernio.com/api/v1/whatsapp/sandbox/sessions
+                    2. POST https://api.zernio.com/v2/channels/whatsapp/sandbox/sessions
                        con {"phone": "+52..."} (tu celular)
                     3. Te llega un WhatsApp desde ese número. Respóndelo desde tu celular.
                     4. Listo: quedas activado por 7 días, con 50 mensajes por día.
@@ -497,7 +516,6 @@ class MensajeEntrante:
     # "contexto" lleva lo que cada proveedor necesita para poder responder:
     #   evento_id       -> id unico del evento, para no procesar dos veces lo mismo
     #   conversation_id -> Zernio: en que conversacion hay que responder
-    #   account_id      -> Zernio: que cuenta de WhatsApp recibio el mensaje
 
 
 class ProveedorWhatsApp(ABC):
@@ -601,19 +619,31 @@ Business Account, el inbox unificado y los webhooks firmados.
 Documentacion: https://docs.zernio.com/platforms/whatsapp
 """
 
+import base64
 import hashlib
 import hmac
 import logging
 import os
+import time
+import uuid
 
 import httpx
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from agent.providers.base import MensajeEntrante, ProveedorWhatsApp
 
 logger = logging.getLogger("agentkit")
 
-BASE_URL_POR_DEFECTO = "https://zernio.com/api/v1"
+BASE_URL_POR_DEFECTO = "https://api.zernio.com/v2"
+
+# Una firma mas vieja que esto se rechaza: evita que alguien reenvie un webhook capturado.
+# Zernio firma de nuevo en cada reintento, asi que los reintentos no se ven afectados.
+TOLERANCIA_FIRMA_SEGUNDOS = 300
+
+AVISO_FORMATO_V1 = (
+    "Llego un webhook con el formato de la API v1 (los que crea el dashboard de Zernio): "
+    "se ignora. Crealo con POST https://api.zernio.com/v2/webhooks"
+)
 
 
 class ProveedorZernio(ProveedorWhatsApp):
@@ -623,7 +653,7 @@ class ProveedorZernio(ProveedorWhatsApp):
         self.api_key = os.getenv("ZERNIO_API_KEY", "")
         self.webhook_secret = os.getenv("ZERNIO_WEBHOOK_SECRET", "")
         # Opcional: solo se usa para el chequeo de conexion al arrancar.
-        # Para responder, el account_id sale del propio webhook.
+        # Para responder alcanza con el conversation_id que trae el webhook.
         self.account_id = os.getenv("ZERNIO_ACCOUNT_ID", "")
         # Ojo con el "or": os.getenv(clave, default) solo usa el default si la clave NO
         # existe. Como el .env trae "ZERNIO_BASE_URL=" vacia, os.getenv devuelve "" y el
@@ -641,74 +671,128 @@ class ProveedorZernio(ProveedorWhatsApp):
     # ── Recibir ──────────────────────────────────────────────────────────
 
     async def verificar_firma(self, request: Request) -> bool:
-        """Compara el header X-Zernio-Signature contra el HMAC-SHA256 del cuerpo crudo."""
+        """Verifica la firma Standard Webhooks (headers webhook-id, -timestamp y -signature)."""
         if not self.webhook_secret:
             return True  # modo pruebas, ya se advirtio al arrancar
 
-        firma_recibida = request.headers.get("X-Zernio-Signature") or request.headers.get(
-            "X-Late-Signature"
-        )
-        if not firma_recibida:
-            logger.warning("Llego un webhook sin firma X-Zernio-Signature: rechazado")
+        evento_id = request.headers.get("webhook-id", "")
+        marca_de_tiempo = request.headers.get("webhook-timestamp", "")
+        firmas_recibidas = request.headers.get("webhook-signature", "")
+        if not (evento_id and marca_de_tiempo and firmas_recibidas):
+            if request.headers.get("X-Zernio-Signature"):
+                logger.warning(AVISO_FORMATO_V1)
+            else:
+                logger.warning("Llego un webhook sin firma: rechazado")
+            return False
+
+        try:
+            desfase = abs(time.time() - int(marca_de_tiempo))
+        except (ValueError, OverflowError):
+            logger.warning("El webhook-timestamp no es un numero: rechazado")
+            return False
+        if desfase > TOLERANCIA_FIRMA_SEGUNDOS:
+            logger.warning("La firma del webhook es demasiado vieja: rechazado")
             return False
 
         cuerpo = await request.body()
-        firma_esperada = hmac.new(
-            self.webhook_secret.encode("utf-8"), cuerpo, hashlib.sha256
-        ).hexdigest()
+        firmado = f"{evento_id}.{marca_de_tiempo}.".encode("utf-8") + cuerpo
+        firma_esperada = b"v1," + base64.b64encode(
+            hmac.new(self._clave_de_firma(), firmado, hashlib.sha256).digest()
+        )
 
-        # compare_digest sobre str exige ASCII puro. Los headers HTTP pueden traer bytes
-        # que Starlette decodifica como latin-1, y ahi tiraria TypeError: eso escaparia del
-        # handler como un 500, y el proveedor reintentaria el evento siete veces.
-        try:
-            iguales = hmac.compare_digest(firma_esperada, firma_recibida)
-        except TypeError:
-            logger.warning("La firma del webhook trae caracteres invalidos: rechazado")
-            return False
+        # El header puede traer varias firmas separadas por espacios: alcanza con que una sirva.
+        # Se comparan como bytes porque compare_digest sobre str exige ASCII puro y un header
+        # puede traer otra cosa: tiraria TypeError, y eso saldria como un 500 que se reintenta.
+        if any(
+            hmac.compare_digest(firma_esperada, firma.encode("utf-8"))
+            for firma in firmas_recibidas.split()
+        ):
+            return True
 
-        if not iguales:
-            logger.warning("Firma de webhook invalida: rechazado")
-            return False
-        return True
+        logger.warning("Firma de webhook invalida: rechazado")
+        return False
+
+    def _clave_de_firma(self) -> bytes:
+        """Un secret "whsec_..." es una clave en base64. Cualquier otro texto se usa tal cual."""
+        if self.webhook_secret.startswith("whsec_"):
+            clave = self.webhook_secret.removeprefix("whsec_")
+            try:
+                return base64.b64decode(clave + "=" * (-len(clave) % 4), validate=True)
+            except ValueError:
+                pass
+        return self.webhook_secret.encode("utf-8")
 
     async def parsear_webhook(self, request: Request) -> list[MensajeEntrante]:
         """Normaliza el evento message.received de Zernio."""
         payload = await request.json()
 
-        evento = payload.get("event")
+        if payload.get("apiVersion") != 2:
+            logger.warning(AVISO_FORMATO_V1)
+            return []
+
+        evento = payload.get("type")
         if evento != "message.received":
             # message.sent, message.delivered, message.read, etc. no se contestan
             logger.debug(f"Evento ignorado: {evento}")
             return []
+        if payload.get("test"):
+            logger.info("Llego un evento de prueba de Zernio: el webhook funciona")
+            return []
 
-        mensaje = payload.get("message") or {}
+        mensaje = (payload.get("data") or {}).get("object") or {}
+        if payload.get("dataTruncated"):
+            mensaje = await self._releer_mensaje(mensaje)
         if mensaje.get("platform") != "whatsapp":
             return []
 
-        remitente = mensaje.get("sender") or {}
-        # phoneNumber viene en E.164 con "+". Desde abril de 2026 puede faltar
+        # senderPhoneNumber viene en E.164 con "+". Desde abril de 2026 puede faltar
         # (los usuarios con username de WhatsApp no exponen su numero), asi que
         # caemos al identificador que Meta si garantiza.
-        telefono = (remitente.get("phoneNumber") or "").lstrip("+")
+        telefono = (mensaje.get("senderPhoneNumber") or "").lstrip("+")
         if not telefono:
-            telefono = remitente.get("businessScopedUserId") or remitente.get("id") or ""
-
-        cuenta = payload.get("account") or {}
+            telefono = mensaje.get("senderId") or ""
 
         return [
             MensajeEntrante(
                 telefono=telefono,
-                texto=mensaje.get("text") or "",
-                mensaje_id=mensaje.get("platformMessageId") or mensaje.get("id") or "",
+                texto=mensaje.get("message") or "",
+                mensaje_id=mensaje.get("id") or "",
                 # Zernio marca la direccion: solo contestamos lo que entra
                 es_propio=mensaje.get("direction") != "incoming",
                 contexto={
                     "evento_id": payload.get("id", ""),
                     "conversation_id": mensaje.get("conversationId", ""),
-                    "account_id": cuenta.get("id", ""),
                 },
             )
         ]
+
+    async def _releer_mensaje(self, recortado: dict) -> dict:
+        """
+        Un evento de mas de 10.000 caracteres llega sin el texto, solo con los ids.
+        Es raro: pasa cuando trae muchos datos ademas del texto (un pedido, contactos, un
+        anuncio). El mensaje completo se lee de la conversacion.
+        """
+        url = f"{self.base_url}/conversations/{recortado.get('conversationId')}/messages"
+        try:
+            # Hay 5 segundos para contestar el webhook, de ahi el timeout corto
+            async with httpx.AsyncClient(timeout=3.0) as cliente:
+                r = await cliente.get(
+                    url,
+                    params={"sort": "sent-desc", "limit": 50},
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                )
+            r.raise_for_status()
+            mensajes = r.json()["data"]
+        except (httpx.HTTPError, ValueError, KeyError) as e:
+            logger.error(f"No se pudo leer el mensaje completo: {e}")
+            mensajes = []
+
+        for mensaje in mensajes:
+            if mensaje.get("id") == recortado.get("id"):
+                return mensaje
+
+        # Con un 503 Zernio vuelve a mandar el evento en unos segundos
+        raise HTTPException(status_code=503, detail="No se pudo leer el mensaje completo")
 
     # ── Enviar ───────────────────────────────────────────────────────────
 
@@ -718,32 +802,26 @@ class ProveedorZernio(ProveedorWhatsApp):
         """Responde dentro de la conversacion que abrio el cliente."""
         contexto = contexto or {}
         conversation_id = contexto.get("conversation_id")
-        account_id = contexto.get("account_id") or self.account_id
 
         if not self.api_key:
             logger.error("No se puede enviar: falta ZERNIO_API_KEY")
             return False
-        if not conversation_id or not account_id:
-            logger.error(
-                "No se puede enviar: el mensaje no trae conversation_id o account_id"
-            )
+        if not conversation_id:
+            logger.error("No se puede enviar: el mensaje no trae conversation_id")
             return False
 
-        url = f"{self.base_url}/inbox/conversations/{conversation_id}/messages"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
+            # Obligatoria. Si el webhook se reintenta, evita que Zernio mande la respuesta
+            # dos veces: por eso sale del evento y no es siempre al azar.
+            "Idempotency-Key": f"agentkit-{contexto.get('evento_id') or uuid.uuid4()}",
         }
-        # Si el webhook se reintenta, esta clave evita que Zernio mande la respuesta dos veces
-        evento_id = contexto.get("evento_id")
-        if evento_id:
-            headers["Idempotency-Key"] = f"agentkit-{evento_id}"
 
         try:
             async with httpx.AsyncClient(timeout=30.0) as cliente:
                 r = await cliente.post(
-                    url,
-                    json={"accountId": account_id, "message": mensaje},
+                    f"{self.base_url}/messages",
+                    json={"conversationId": conversation_id, "message": mensaje},
                     headers=headers,
                 )
         except httpx.HTTPError as e:
@@ -753,16 +831,16 @@ class ProveedorZernio(ProveedorWhatsApp):
         if r.status_code == 200:
             return True
 
-        # Zernio responde {"error": ..., "type": ..., "code": ...}.
-        # Loguear los tres ahorra muchisimo tiempo de diagnostico.
+        # Zernio responde {"error": {"code": ..., "type": ..., "message": ..., "requestId": ...}}.
+        # Loguear los cuatro ahorra muchisimo tiempo de diagnostico.
         detalle = r.text[:500]
         try:
-            cuerpo = r.json()
+            error = r.json()["error"]
             detalle = (
-                f"{cuerpo.get('error')} "
-                f"(type={cuerpo.get('type')}, code={cuerpo.get('code')})"
+                f"{error['message']} (type={error.get('type')}, code={error.get('code')}, "
+                f"requestId={error.get('requestId')})"
             )
-        except ValueError:
+        except (ValueError, KeyError, TypeError):
             pass
         logger.error(f"Zernio rechazo el envio [{r.status_code}]: {detalle}")
         return False
@@ -782,8 +860,7 @@ class ProveedorZernio(ProveedorWhatsApp):
         try:
             async with httpx.AsyncClient(timeout=15.0) as cliente:
                 r = await cliente.get(
-                    f"{self.base_url}/whatsapp/number-info",
-                    params={"accountId": self.account_id},
+                    f"{self.base_url}/channels/whatsapp/{self.account_id}",
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
         except httpx.HTTPError as e:
@@ -794,8 +871,8 @@ class ProveedorZernio(ProveedorWhatsApp):
 
         telefono = r.json().get("phone") or {}
         return True, (
-            f"Numero {telefono.get('display_phone_number', '?')} conectado "
-            f"(calidad: {telefono.get('quality_rating', '?')})"
+            f"Numero {telefono.get('displayPhoneNumber') or '?'} conectado "
+            f"(calidad: {telefono.get('qualityRating') or '?'})"
         )
 ```
 
@@ -1121,6 +1198,9 @@ async def webhook_handler(request: Request, tareas: BackgroundTasks):
 
     try:
         mensajes = await proveedor.parsear_webhook(request)
+    except HTTPException:
+        # El adaptador pide un reintento a proposito: el proveedor tiene que ver el codigo
+        raise
     except Exception as e:  # noqa: BLE001
         # Un payload raro no debe hacer que el proveedor reintente para siempre
         logger.error(f"No se pudo leer el webhook: {e}")
@@ -2007,20 +2087,28 @@ Solo ejecutar si el usuario confirma que quiere hacer deploy.
    Paso 5: Configura el webhook
 
       Si ZERNIO:
-         2. Ve al dashboard de Zernio → Webhooks → Create webhook
-         3. URL: https://tu-app.up.railway.app/webhook
-         4. Secret: el mismo valor que pusiste en ZERNIO_WEBHOOK_SECRET
-         5. Eventos: marca "message.received" → Guardar
-         6. Usa el botón "Send test" para confirmar que tu servidor responde 200
+         Claude Code lo crea por ti cuando le pases la URL. NO lo crees desde el
+         dashboard de Zernio: ahí todavía sale con el formato de la API v1 y el
+         agente lo rechaza.
 
-         También se puede hacer por API:
-            curl -X POST https://zernio.com/api/v1/webhooks/settings \
+         2. Crear el webhook, con el mismo secret que pusiste en ZERNIO_WEBHOOK_SECRET:
+            curl -X POST https://api.zernio.com/v2/webhooks \
               -H "Authorization: Bearer $ZERNIO_API_KEY" \
+              -H "Idempotency-Key: agentkit-$(date +%s)" \
               -H "Content-Type: application/json" \
               -d '{"name":"agentkit",
                    "url":"https://tu-app.up.railway.app/webhook",
                    "secret":"tu-webhook-secret",
                    "events":["message.received"]}'
+
+         3. Con el "id" que devuelve, mandar un evento de prueba:
+            curl -X POST https://api.zernio.com/v2/webhooks/WEBHOOK_ID/tests \
+              -H "Authorization: Bearer $ZERNIO_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d '{"event":"message.received"}'
+
+            Tiene que contestar "delivered": true. Si contesta false con statusCode 401,
+            el secret del webhook no es igual a ZERNIO_WEBHOOK_SECRET.
 
       Si META:
          2. Ve a developers.facebook.com → tu app → WhatsApp → Configuration
@@ -2136,7 +2224,7 @@ WHATSAPP_PROVIDER=
 ZERNIO_API_KEY=
 ZERNIO_WEBHOOK_SECRET=
 ZERNIO_ACCOUNT_ID=                  # opcional, solo para el chequeo de arranque
-ZERNIO_BASE_URL=                    # opcional, default https://zernio.com/api/v1
+ZERNIO_BASE_URL=                    # opcional, default https://api.zernio.com/v2
 
 # ── Meta Cloud API (si WHATSAPP_PROVIDER=meta) ────────────
 META_ACCESS_TOKEN=
